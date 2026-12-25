@@ -147,6 +147,18 @@ impl LoadConfiguration for PumpkinConfig {
                 self.advanced.networking.java.encryption,
                 "When online mode is enabled, encryption must be enabled"
             );
+            let authentication = &self.advanced.networking.java.authentication;
+            if authentication.offline_fallback {
+                let custom_authentication = authentication.url.is_some()
+                    || !authentication.fallbacks.is_empty()
+                    || authentication.prevent_proxy_connection_auth_url.is_some();
+                let custom_lookup = authentication.profile_by_name_url.is_some()
+                    || !authentication.profile_by_name_fallbacks.is_empty();
+                assert_eq!(
+                    custom_authentication, custom_lookup,
+                    "When offline_fallback is enabled, custom authentication providers need matching profile lookup URLs"
+                );
+            }
         }
 
         // Validate Bedrock
@@ -162,6 +174,15 @@ impl LoadConfiguration for PumpkinConfig {
             assert!(
                 self.advanced.networking.java.online_mode,
                 "When allow_chat_reports is enabled, java.online_mode must be enabled"
+            );
+            assert!(
+                !self
+                    .advanced
+                    .networking
+                    .java
+                    .authentication
+                    .offline_fallback,
+                "When allow_chat_reports is enabled, java.authentication.offline_fallback must be disabled"
             );
         }
     }
@@ -702,6 +723,36 @@ mod tests {
             );
             config.validate();
         }
+    }
+
+    #[test]
+    fn hybrid_auth_configuration_parses() {
+        let source = r"
+[networking.java.authentication]
+ely_by = true
+offline_fallback = true
+";
+        let (config, _, diagnostics) =
+            parse_configuration::<PumpkinConfig>(source, std::path::Path::new("pumpkin.toml"));
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let java = &config.advanced.networking.java;
+        assert!(java.online_mode);
+        assert!(java.encryption);
+        assert!(java.authentication.ely_by);
+        assert!(java.authentication.offline_fallback);
+        config.validate();
+    }
+
+    #[test]
+    #[should_panic(expected = "custom authentication providers need matching profile lookup URLs")]
+    fn hybrid_custom_auth_requires_profile_lookup() {
+        let mut config = PumpkinConfig::default();
+        let authentication = &mut config.advanced.networking.java.authentication;
+        authentication.offline_fallback = true;
+        authentication.url = Some(
+            "https://auth.example.com/hasJoined?username={username}&serverId={server_hash}".into(),
+        );
+        config.validate();
     }
 
     #[test]

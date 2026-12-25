@@ -58,6 +58,13 @@ const MOJANG_PROFILE_BY_NAME_URL: &str =
     "https://api.mojang.com/users/profiles/minecraft/{username}";
 const MOJANG_PROFILE_BY_UUID_URL: &str =
     "https://sessionserver.mojang.com/session/minecraft/profile/{uuid}?unsigned=false";
+const ELY_BY_HAS_JOINED_URL: &str =
+    "https://authserver.ely.by/session/hasJoined?username={username}&serverId={server_hash}";
+const ELY_BY_PROFILE_BY_NAME_URL: &str =
+    "https://authserver.ely.by/api/users/profiles/minecraft/{username}";
+const ELY_BY_PROFILE_BY_UUID_URL: &str =
+    "https://authserver.ely.by/session/profile/{uuid}?unsigned=false";
+const ELY_BY_TEXTURE_DOMAINS: [&str; 2] = ["ely.by", ".ely.by"];
 
 /// Creates an HTTP client using the configured authentication timeouts.
 fn create_client(auth_config: &AuthenticationConfig) -> reqwest::Client {
@@ -100,6 +107,23 @@ pub async fn authenticate(
     ip: &IpAddr,
     auth_config: &AuthenticationConfig,
 ) -> Result<GameProfile, AuthError> {
+    authenticate_with_ely(
+        username,
+        server_hash,
+        ip,
+        auth_config,
+        auth_config.ely_by.then_some(ELY_BY_HAS_JOINED_URL),
+    )
+    .await
+}
+
+async fn authenticate_with_ely(
+    username: &str,
+    server_hash: &str,
+    ip: &IpAddr,
+    auth_config: &AuthenticationConfig,
+    ely_has_joined_url: Option<&str>,
+) -> Result<GameProfile, AuthError> {
     let primary_url = if auth_config.prevent_proxy_connections {
         auth_config
             .prevent_proxy_connection_auth_url
@@ -122,6 +146,7 @@ pub async fn authenticate(
 
     let mut unverified_count = 0;
     let mut last_unknown_status = None;
+    let mut had_error = false;
 
     for url_template in candidate_urls {
         let address = format_auth_url(url_template, username, server_hash, ip);
@@ -132,6 +157,7 @@ pub async fn authenticate(
                 tracing::warn!(
                     "Authentication server at '{address}' is down or unreachable: {err}"
                 );
+                had_error = true;
                 continue;
             }
         };
@@ -139,6 +165,7 @@ pub async fn authenticate(
         let status = response.status();
         if status.is_server_error() {
             tracing::warn!("Authentication server at '{address}' returned server error: {status}");
+            had_error = true;
             continue;
         }
 
@@ -147,6 +174,7 @@ pub async fn authenticate(
                 Ok(profile) => return Ok(profile),
                 Err(err) => {
                     tracing::warn!("Failed to parse GameProfile response from '{address}': {err}");
+                    had_error = true;
                 }
             },
             StatusCode::NO_CONTENT => {
@@ -158,6 +186,30 @@ pub async fn authenticate(
         }
     }
 
+    if let Some(ely_url) = ely_has_joined_url {
+        let address = format_auth_url(ely_url, username, server_hash, ip);
+        let mut ely_unverified = false;
+        let mut ely_error = false;
+        match authenticate_ely(&client, &address).await {
+            Ok(Some(profile)) => return Ok(profile),
+            Ok(None) => ely_unverified = true,
+            Err(AuthError::UnknownStatusCode(status)) => {
+                last_unknown_status = Some(status);
+            }
+            Err(_) => ely_error = true,
+        }
+
+        if had_error || ely_error {
+            return Err(AuthError::FailedResponse);
+        }
+        if unverified_count > 0 || ely_unverified {
+            return Err(AuthError::UnverifiedUsername);
+        }
+        return last_unknown_status.map_or(Err(AuthError::FailedResponse), |status| {
+            Err(AuthError::UnknownStatusCode(status))
+        });
+    }
+
     if unverified_count > 0 {
         Err(AuthError::UnverifiedUsername)
     } else if let Some(status) = last_unknown_status {
@@ -165,6 +217,75 @@ pub async fn authenticate(
     } else {
         Err(AuthError::FailedResponse)
     }
+}
+
+async fn authenticate_ely(
+    client: &reqwest::Client,
+    address: &str,
+) -> Result<Option<GameProfile>, AuthError> {
+    let response = match client.get(address).send().await {
+        Ok(response) => response,
+        Err(err) => {
+            tracing::warn!(
+                "Ely.by authentication server at '{address}' is down or unreachable: {err}"
+            );
+            return Err(AuthError::FailedResponse);
+        }
+    };
+
+    let status = response.status();
+    match status {
+        StatusCode::OK => match response.json::<GameProfile>().await {
+            Ok(profile) => Ok(Some(profile)),
+            Err(err) => {
+                tracing::warn!(
+                    "Failed to parse Ely.by GameProfile response from '{address}': {err}"
+                );
+                Err(AuthError::FailedResponse)
+            }
+        },
+        StatusCode::NO_CONTENT | StatusCode::UNAUTHORIZED => Ok(None),
+        other if other.is_server_error() => {
+            tracing::warn!(
+                "Ely.by authentication server at '{address}' returned server error: {status}"
+            );
+            Err(AuthError::FailedResponse)
+        }
+        other => {
+            tracing::warn!(
+                "Ely.by authentication server at '{address}' returned unexpected status: {other}"
+            );
+            Err(AuthError::UnknownStatusCode(other))
+        }
+    }
+}
+
+/// Checks whether any enabled authentication provider knows this username.
+pub async fn requires_authentication(
+    username: &str,
+    auth_config: &AuthenticationConfig,
+) -> Result<bool, AuthError> {
+    Ok(lookup_profile_by_name(username, auth_config)
+        .await?
+        .is_some())
+}
+
+/// Builds the texture policy for a login, including Ely.by domains when the provider is enabled.
+#[must_use]
+pub fn texture_config_for_login(auth_config: &AuthenticationConfig) -> TextureConfig {
+    let mut textures = auth_config.textures.clone();
+    if auth_config.ely_by {
+        for domain in ELY_BY_TEXTURE_DOMAINS {
+            if !textures
+                .allowed_url_domains
+                .iter()
+                .any(|allowed| allowed == domain)
+            {
+                textures.allowed_url_domains.push(domain.to_string());
+            }
+        }
+    }
+    textures
 }
 
 /// Checks that a `textures` property decodes and only points at allowed texture URLs.
@@ -225,11 +346,17 @@ pub fn is_texture_url_valid(url: &Url, config: &TextureConfig) -> Result<(), Tex
     if !config
         .allowed_url_domains
         .iter()
-        .any(|allowed_domain| domain.ends_with(allowed_domain))
+        .any(|allowed_domain| is_domain_allowed(domain, allowed_domain))
     {
         return Err(TextureError::DisallowedUrlDomain(domain.to_string()));
     }
     Ok(())
+}
+
+fn is_domain_allowed(domain: &str, allowed: &str) -> bool {
+    allowed
+        .strip_prefix('.')
+        .map_or(domain == allowed, |_| domain.ends_with(allowed))
 }
 
 /// Fetches the player certificate keys a services endpoint publishes.
@@ -284,6 +411,19 @@ pub async fn lookup_profile_by_name(
     name: &str,
     auth_config: &AuthenticationConfig,
 ) -> Result<Option<(Uuid, String)>, AuthError> {
+    lookup_profile_by_name_with_ely(
+        name,
+        auth_config,
+        auth_config.ely_by.then_some(ELY_BY_PROFILE_BY_NAME_URL),
+    )
+    .await
+}
+
+async fn lookup_profile_by_name_with_ely(
+    name: &str,
+    auth_config: &AuthenticationConfig,
+    ely_lookup_url: Option<&str>,
+) -> Result<Option<(Uuid, String)>, AuthError> {
     let primary_url = auth_config
         .profile_by_name_url
         .as_deref()
@@ -299,54 +439,74 @@ pub async fn lookup_profile_by_name(
 
     let mut not_found_count = 0;
     let mut last_unknown_status = None;
+    let mut had_error = false;
 
     for url_template in candidate_urls {
         let address = url_template.replace("{username}", name);
-
-        let response = match client.get(&address).send().await {
-            Ok(resp) => resp,
-            Err(err) => {
-                tracing::warn!(
-                    "Profile lookup server at '{address}' is down or unreachable: {err}"
-                );
-                continue;
-            }
-        };
-
-        let status = response.status();
-        if status.is_server_error() {
-            tracing::warn!("Profile lookup server at '{address}' returned server error: {status}");
-            continue;
-        }
-
-        match status {
-            StatusCode::OK => match response.json::<MojangProfileByNameResponse>().await {
-                Ok(profile) => {
-                    let parsed_uuid =
-                        Uuid::parse_str(&profile.id).map_err(|_| AuthError::FailedParse)?;
-                    return Ok(Some((parsed_uuid, profile.name)));
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        "Failed to parse profile by name response from '{address}': {err}"
-                    );
-                }
-            },
-            StatusCode::NO_CONTENT | StatusCode::NOT_FOUND => {
-                not_found_count += 1;
-            }
-            other => {
-                last_unknown_status = Some(other);
-            }
+        match lookup_profile_by_name_at_url(&client, &address).await {
+            Ok(Some(profile)) => return Ok(Some(profile)),
+            Ok(None) => not_found_count += 1,
+            Err(AuthError::UnknownStatusCode(status)) => last_unknown_status = Some(status),
+            Err(_) => had_error = true,
         }
     }
 
-    if not_found_count > 0 {
+    if let Some(ely_url) = ely_lookup_url {
+        let address = ely_url.replace("{username}", name);
+        match lookup_profile_by_name_at_url(&client, &address).await {
+            Ok(Some(profile)) => return Ok(Some(profile)),
+            Ok(None) => {}
+            Err(AuthError::UnknownStatusCode(status)) => last_unknown_status = Some(status),
+            Err(_) => had_error = true,
+        }
+    }
+
+    if had_error {
+        Err(AuthError::FailedResponse)
+    } else if not_found_count > 0 && last_unknown_status.is_none() {
         Ok(None)
     } else if let Some(status) = last_unknown_status {
         Err(AuthError::UnknownStatusCode(status))
     } else {
         Err(AuthError::FailedResponse)
+    }
+}
+
+async fn lookup_profile_by_name_at_url(
+    client: &reqwest::Client,
+    address: &str,
+) -> Result<Option<(Uuid, String)>, AuthError> {
+    let response = match client.get(address).send().await {
+        Ok(response) => response,
+        Err(err) => {
+            tracing::warn!("Profile lookup server at '{address}' is down or unreachable: {err}");
+            return Err(AuthError::FailedResponse);
+        }
+    };
+
+    let status = response.status();
+    if status.is_server_error() {
+        tracing::warn!("Profile lookup server at '{address}' returned server error: {status}");
+        return Err(AuthError::FailedResponse);
+    }
+
+    match status {
+        StatusCode::OK => match response.json::<MojangProfileByNameResponse>().await {
+            Ok(profile) => {
+                if let Ok(parsed_uuid) = Uuid::parse_str(&profile.id) {
+                    Ok(Some((parsed_uuid, profile.name)))
+                } else {
+                    tracing::warn!("Profile lookup server at '{address}' returned an invalid UUID");
+                    Err(AuthError::FailedResponse)
+                }
+            }
+            Err(err) => {
+                tracing::warn!("Failed to parse profile by name response from '{address}': {err}");
+                Err(AuthError::FailedResponse)
+            }
+        },
+        StatusCode::NO_CONTENT | StatusCode::NOT_FOUND => Ok(None),
+        other => Err(AuthError::UnknownStatusCode(other)),
     }
 }
 
@@ -373,6 +533,19 @@ pub async fn fetch_profile_by_uuid(
     uuid: Uuid,
     auth_config: &AuthenticationConfig,
 ) -> Result<Option<GameProfile>, AuthError> {
+    fetch_profile_by_uuid_with_ely(
+        uuid,
+        auth_config,
+        auth_config.ely_by.then_some(ELY_BY_PROFILE_BY_UUID_URL),
+    )
+    .await
+}
+
+async fn fetch_profile_by_uuid_with_ely(
+    uuid: Uuid,
+    auth_config: &AuthenticationConfig,
+    ely_profile_url: Option<&str>,
+) -> Result<Option<GameProfile>, AuthError> {
     let primary_url = auth_config
         .profile_by_uuid_url
         .as_deref()
@@ -388,6 +561,7 @@ pub async fn fetch_profile_by_uuid(
 
     let mut not_found_count = 0;
     let mut last_unknown_status = None;
+    let mut had_error = false;
 
     let uuid_simple = uuid.simple().to_string();
 
@@ -395,43 +569,65 @@ pub async fn fetch_profile_by_uuid(
         let address = url_template
             .replace("{uuid}", &uuid_simple)
             .replace("{uuid_hyphenated}", &uuid.to_string());
-
-        let response = match client.get(&address).send().await {
-            Ok(resp) => resp,
-            Err(err) => {
-                tracing::warn!("Profile fetch server at '{address}' is down or unreachable: {err}");
-                continue;
-            }
-        };
-
-        let status = response.status();
-        if status.is_server_error() {
-            tracing::warn!("Profile fetch server at '{address}' returned server error: {status}");
-            continue;
-        }
-
-        match status {
-            StatusCode::OK => match response.json::<GameProfile>().await {
-                Ok(profile) => return Ok(Some(profile)),
-                Err(err) => {
-                    tracing::warn!("Failed to parse GameProfile response from '{address}': {err}");
-                }
-            },
-            StatusCode::NO_CONTENT | StatusCode::NOT_FOUND => {
-                not_found_count += 1;
-            }
-            other => {
-                last_unknown_status = Some(other);
-            }
+        match fetch_profile_by_uuid_at_url(&client, &address).await {
+            Ok(Some(profile)) => return Ok(Some(profile)),
+            Ok(None) => not_found_count += 1,
+            Err(AuthError::UnknownStatusCode(status)) => last_unknown_status = Some(status),
+            Err(_) => had_error = true,
         }
     }
 
-    if not_found_count > 0 {
+    if let Some(ely_url) = ely_profile_url {
+        let address = ely_url
+            .replace("{uuid}", &uuid_simple)
+            .replace("{uuid_hyphenated}", &uuid.to_string());
+        match fetch_profile_by_uuid_at_url(&client, &address).await {
+            Ok(Some(profile)) => return Ok(Some(profile)),
+            Ok(None) => {}
+            Err(AuthError::UnknownStatusCode(status)) => last_unknown_status = Some(status),
+            Err(_) => had_error = true,
+        }
+    }
+
+    if had_error {
+        Err(AuthError::FailedResponse)
+    } else if not_found_count > 0 && last_unknown_status.is_none() {
         Ok(None)
     } else if let Some(status) = last_unknown_status {
         Err(AuthError::UnknownStatusCode(status))
     } else {
         Err(AuthError::FailedResponse)
+    }
+}
+
+async fn fetch_profile_by_uuid_at_url(
+    client: &reqwest::Client,
+    address: &str,
+) -> Result<Option<GameProfile>, AuthError> {
+    let response = match client.get(address).send().await {
+        Ok(response) => response,
+        Err(err) => {
+            tracing::warn!("Profile fetch server at '{address}' is down or unreachable: {err}");
+            return Err(AuthError::FailedResponse);
+        }
+    };
+
+    let status = response.status();
+    if status.is_server_error() {
+        tracing::warn!("Profile fetch server at '{address}' returned server error: {status}");
+        return Err(AuthError::FailedResponse);
+    }
+
+    match status {
+        StatusCode::OK => match response.json::<GameProfile>().await {
+            Ok(profile) => Ok(Some(profile)),
+            Err(err) => {
+                tracing::warn!("Failed to parse GameProfile response from '{address}': {err}");
+                Err(AuthError::FailedResponse)
+            }
+        },
+        StatusCode::NO_CONTENT | StatusCode::NOT_FOUND => Ok(None),
+        other => Err(AuthError::UnknownStatusCode(other)),
     }
 }
 
@@ -473,7 +669,9 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        Engine, ProfileTextures, Property, TextureConfig, general_purpose, retain_valid_textures,
+        AuthError, AuthenticationConfig, Engine, ProfileTextures, Property, TextureConfig,
+        authenticate_with_ely, general_purpose, is_texture_url_valid, retain_valid_textures,
+        texture_config_for_login,
     };
     use crate::net::GameProfile;
 
@@ -521,6 +719,178 @@ mod tests {
         )]);
         retain_valid_textures(&mut profile, &TextureConfig::default());
         assert!(profile.properties.load().is_empty());
+    }
+
+    #[test]
+    fn ely_textures_are_retained_for_ely_logins() {
+        let auth_config = AuthenticationConfig {
+            ely_by: true,
+            textures: TextureConfig {
+                allowed_url_domains: vec![".minecraft.net".into()],
+                ..TextureConfig::default()
+            },
+            ..AuthenticationConfig::default()
+        };
+        let textures = texture_config_for_login(&auth_config);
+        let ely_textures = TEXTURES.replace(
+            "https://textures.minecraft.net/texture/abc",
+            "http://ely.by/storage/skins/abc.png",
+        );
+        let mut profile = profile_with(vec![
+            encoded_textures(&ely_textures),
+            property("ely", "value"),
+        ]);
+        retain_valid_textures(&mut profile, &textures);
+        assert_eq!(profile.properties.load().len(), 2);
+
+        let subdomain = reqwest::Url::parse("https://skinsystem.ely.by/skins/a.png").unwrap();
+        assert!(is_texture_url_valid(&subdomain, &textures).is_ok());
+        let lookalike = reqwest::Url::parse("http://notely.by/skin.png").unwrap();
+        assert!(matches!(
+            is_texture_url_valid(&lookalike, &textures),
+            Err(super::TextureError::DisallowedUrlDomain(_))
+        ));
+    }
+
+    async fn spawn_ely_mock() -> Result<
+        (
+            std::net::SocketAddr,
+            tokio::task::JoinHandle<Result<(), std::io::Error>>,
+        ),
+        Box<dyn std::error::Error>,
+    > {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let addr = listener.local_addr()?;
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut request = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    let n = stream.read(&mut buf).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let request = String::from_utf8_lossy(&request);
+                let path = request.lines().next().unwrap_or_default();
+                let (status, body) = if path.starts_with("GET /primary") {
+                    ("204 No Content", "")
+                } else if path.starts_with("GET /elyprofile") && path.contains("username=ElyUser") {
+                    (
+                        "200 OK",
+                        r#"{"id":"069a79f444e94726a5befca90e38aaf5","name":"ElyUser"}"#,
+                    )
+                } else if path.starts_with("GET /elyprofile") && path.contains("username=ElyDown") {
+                    ("500 Internal Server Error", "")
+                } else if path.starts_with("GET /elyprofile") {
+                    ("204 No Content", "")
+                } else if path.starts_with("GET /ely") && path.contains("username=ElyUser") {
+                    (
+                        "200 OK",
+                        r#"{"id":"069a79f444e94726a5befca90e38aaf5","name":"ElyUser","properties":[{"name":"textures","value":"e30=","signature":"sig"}]}"#,
+                    )
+                } else if path.starts_with("GET /ely") && path.contains("username=ElyDown") {
+                    ("500 Internal Server Error", "")
+                } else if path.starts_with("GET /ely") {
+                    (
+                        "401 Unauthorized",
+                        r#"{"error":"ForbiddenOperationException"}"#,
+                    )
+                } else {
+                    ("404 Not Found", "")
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await?;
+                stream.shutdown().await?;
+            }
+            Ok::<(), std::io::Error>(())
+        });
+        Ok((addr, task))
+    }
+
+    #[tokio::test]
+    async fn ely_verification_falls_back_and_reports_server_failures()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let (addr, mock) = spawn_ely_mock().await?;
+        let config = AuthenticationConfig {
+            url: Some(format!(
+                "http://{addr}/primary?username={{username}}&serverId={{server_hash}}"
+            )),
+            ..AuthenticationConfig::default()
+        };
+        let ely_url = format!("http://{addr}/ely?username={{username}}&serverId={{server_hash}}");
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+        let profile =
+            authenticate_with_ely("ElyUser", "hash", &ip, &config, Some(&ely_url)).await?;
+        assert_eq!(profile.name, "ElyUser");
+        assert_eq!(profile.properties.load().len(), 1);
+
+        assert!(matches!(
+            authenticate_with_ely("Nobody", "hash", &ip, &config, Some(&ely_url)).await,
+            Err(AuthError::UnverifiedUsername)
+        ));
+        assert!(matches!(
+            authenticate_with_ely("ElyDown", "hash", &ip, &config, Some(&ely_url)).await,
+            Err(AuthError::FailedResponse)
+        ));
+
+        mock.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ely_profile_lookup_is_used_for_hybrid_detection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (addr, mock) = spawn_ely_mock().await?;
+        let lookup_config = AuthenticationConfig {
+            profile_by_name_url: Some(format!("http://{addr}/primary?username={{username}}")),
+            ..AuthenticationConfig::default()
+        };
+        let ely_lookup_url = format!("http://{addr}/elyprofile?username={{username}}");
+        let (uuid, name) = super::lookup_profile_by_name_with_ely(
+            "ElyUser",
+            &lookup_config,
+            Some(&ely_lookup_url),
+        )
+        .await?
+        .unwrap();
+        assert_eq!(name, "ElyUser");
+        assert_eq!(
+            uuid,
+            uuid::Uuid::parse_str("069a79f444e94726a5befca90e38aaf5")?
+        );
+        assert!(
+            super::lookup_profile_by_name_with_ely("Nobody", &lookup_config, Some(&ely_lookup_url))
+                .await?
+                .is_none()
+        );
+        assert!(matches!(
+            super::lookup_profile_by_name_with_ely(
+                "ElyDown",
+                &lookup_config,
+                Some(&ely_lookup_url)
+            )
+            .await,
+            Err(AuthError::FailedResponse)
+        ));
+
+        mock.abort();
+        Ok(())
     }
 
     // Third-party auth servers (drasl, Blessing Skin, littleskin.cn) don't send

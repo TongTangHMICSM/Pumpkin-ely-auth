@@ -108,7 +108,7 @@ impl PendingConnection {
             return Some(PacketHandlerResult::Stop);
         }
 
-        if server.advanced_config.networking.java.online_mode {
+        if self.online_mode {
             match self.authenticate(server, &server_hash, &profile_name).await {
                 Ok(new_profile) => self.gameprofile = Some(new_profile),
                 Err(error) => {
@@ -302,15 +302,10 @@ impl PendingConnection {
                 return Err(AuthError::Banned);
             }
         }
-        authentication::retain_valid_textures(
-            &mut profile,
-            &server
-                .advanced_config
-                .networking
-                .java
-                .authentication
-                .textures,
+        let textures = authentication::texture_config_for_login(
+            &server.advanced_config.networking.java.authentication,
         );
+        authentication::retain_valid_textures(&mut profile, &textures);
         Ok(profile)
     }
 }

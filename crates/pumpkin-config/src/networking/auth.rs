@@ -11,6 +11,15 @@ pub struct AuthenticationConfig {
     /// Whether to use Mojang authentication.
     #[toml(default = Self::default().enabled)]
     pub enabled: bool,
+    /// Whether to also verify accounts and textures through Ely.by.
+    #[toml(default = Self::default().ely_by)]
+    pub ely_by: bool,
+    /// Allow usernames not registered with any enabled authentication provider to join offline.
+    ///
+    /// Only applies when Java online mode is enabled. Registered names still require session verification.
+    /// Custom authentication URLs need matching profile lookup URLs set as well.
+    #[toml(default = Self::default().offline_fallback)]
+    pub offline_fallback: bool,
     /// Optional custom authentication URL.
     #[toml(default = Self::default().url)]
     pub url: Option<String>,
@@ -59,6 +68,8 @@ impl Default for AuthenticationConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            ely_by: false,
+            offline_fallback: false,
             prevent_proxy_connections: false,
             player_profile: PlayerProfileConfig::default(),
             textures: TextureConfig::default(),
@@ -129,7 +140,12 @@ impl Default for TextureConfig {
         Self {
             enabled: true,
             allowed_url_schemes: vec!["http".into(), "https".into()],
-            allowed_url_domains: vec![".minecraft.net".into(), ".mojang.com".into()],
+            allowed_url_domains: vec![
+                ".minecraft.net".into(),
+                ".mojang.com".into(),
+                "ely.by".into(),
+                ".ely.by".into(),
+            ],
             types: TextureTypes::default(),
         }
     }

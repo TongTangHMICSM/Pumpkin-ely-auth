@@ -71,6 +71,8 @@ pub struct PendingConnection {
     pub network_writer: TCPNetworkEncoder<BufWriter<JavaWriteHalf>>,
     pub network_reader: TCPNetworkDecoder<BufReader<JavaReadHalf>>,
     pub gameprofile: Option<GameProfile>,
+    /// Whether this connection must complete session authentication.
+    pub online_mode: bool,
     pub config: Option<PlayerConfig>,
     pub brand: Option<String>,
     pub packet_limiter: PacketRateLimiter,
@@ -138,6 +140,7 @@ impl PendingConnection {
             network_writer: TCPNetworkEncoder::new(BufWriter::new(write)),
             network_reader: TCPNetworkDecoder::new(BufReader::new(read)),
             gameprofile: None,
+            online_mode: false,
             config: None,
             brand: None,
             packet_limiter,

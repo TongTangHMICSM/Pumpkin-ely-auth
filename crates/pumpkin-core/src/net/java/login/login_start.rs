@@ -59,7 +59,25 @@ impl PendingConnection {
                 }
             }
         } else {
-            let id = if server.advanced_config.networking.java.online_mode {
+            let java_config = &server.advanced_config.networking.java;
+            let online_mode = match resolve_online_mode(server, &login_start.name).await {
+                Ok(online) => online,
+                Err(error) => {
+                    tracing::warn!(
+                        "Failed to check whether '{}' is a registered account: {error}",
+                        login_start.name
+                    );
+                    self.kick(TextComponent::translate_cross(
+                        translation::java::MULTIPLAYER_DISCONNECT_AUTHSERVERS_DOWN,
+                        translation::bedrock::DISCONNECT_LOGINFAILEDINFO_SERVERSUNAVAILABLE,
+                        [],
+                    ))
+                    .await;
+                    return Some(PacketHandlerResult::Stop);
+                }
+            };
+
+            let id = if online_mode {
                 login_start.uuid
             } else {
                 offline_uuid(&login_start.name)
@@ -85,11 +103,11 @@ impl PendingConnection {
             }
 
             self.gameprofile = Some(profile.clone());
+            self.online_mode = online_mode;
 
-            let online_mode = server.advanced_config.networking.java.online_mode;
             // Clients before 1.20.5 have no `should_authenticate` flag in `CEncryptionRequest`
             // and always contact Mojang's session server on encryption.
-            if server.advanced_config.networking.java.encryption
+            if java_config.encryption
                 && (online_mode
                     || self.version.load() >= pumpkin_util::version::JavaMinecraftVersion::V_1_20_5)
             {
@@ -127,4 +145,15 @@ impl PendingConnection {
         .await;
         self.session_key_exchange = Some(exchange);
     }
+}
+
+async fn resolve_online_mode(server: &Server, name: &str) -> Result<bool, AuthError> {
+    let java_config = &server.advanced_config.networking.java;
+    if !java_config.online_mode {
+        return Ok(false);
+    }
+    if !java_config.authentication.offline_fallback {
+        return Ok(true);
+    }
+    authentication::requires_authentication(name, &java_config.authentication).await
 }
