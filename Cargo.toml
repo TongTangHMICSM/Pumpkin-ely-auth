@@ -390,6 +390,12 @@ rustls = { version = "0.23.49", default-features = false, features = [
     "tls12",
     "logging",
 ] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = [
+    "aws_lc_rs",
+    "tls12",
+    "logging",
+] }
+rcgen = "0.14.12"
 zip = { version = "9.9", default-features = false, features = [
     "deflate-flate2",
 ] }

@@ -70,6 +70,7 @@ hex.workspace = true
 # authentication
 reqwest = { workspace = true, features = ["json"] }
 rustls.workspace = true
+tokio-rustls.workspace = true
 
 sha1.workspace = true
 md5.workspace = true
@@ -115,6 +116,7 @@ xxhash-rust.workspace = true
 libc = { workspace = true }
 
 [dev-dependencies]
+rcgen.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

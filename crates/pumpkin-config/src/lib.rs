@@ -170,6 +170,14 @@ impl LoadConfiguration for PumpkinConfig {
             self.advanced.networking.bedrock.view_distance <= max_vd,
             "Bedrock View distance must be at most {MAX_VIEW_DISTANCE}"
         );
+        let bedrock = &self.advanced.networking.bedrock;
+        if bedrock.enabled && bedrock.nethernet.enabled {
+            assert_eq!(
+                bedrock.nethernet.https_certificate.is_some(),
+                bedrock.nethernet.https_private_key.is_some(),
+                "networking.bedrock.nethernet.https_certificate and https_private_key must be configured together"
+            );
+        }
         if self.basic.allow_chat_reports {
             assert!(
                 self.advanced.networking.java.online_mode,
@@ -752,6 +760,21 @@ offline_fallback = true
         authentication.url = Some(
             "https://auth.example.com/hasJoined?username={username}&serverId={server_hash}".into(),
         );
+        config.validate();
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "https_certificate and https_private_key must be configured together"
+    )]
+    fn bedrock_https_requires_certificate_and_key() {
+        let mut config = PumpkinConfig::default();
+        config
+            .advanced
+            .networking
+            .bedrock
+            .nethernet
+            .https_certificate = Some("certificate.pem".into());
         config.validate();
     }
 

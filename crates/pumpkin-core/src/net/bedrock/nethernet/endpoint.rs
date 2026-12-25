@@ -10,6 +10,7 @@ use axum::{
     },
     response::{IntoResponse, Response},
     routing::{get, post},
+    serve::ListenerExt,
 };
 use pumpkin_auth::{jwt::Jwks, p384::ecdsa::SigningKey};
 use pumpkin_world::{CURRENT_BEDROCK_MC_PROTOCOL, CURRENT_BEDROCK_MC_VERSION};
@@ -23,6 +24,7 @@ use tracing::{debug, info, trace, warn};
 use crate::server::Server;
 
 use super::ice_socket::IceSocket;
+use super::signaling::{SignalingListener, load_tls_acceptor};
 use super::state::NetherNetState;
 use super::{
     discovery::NetherNetDiscovery, ice_router::IceRouter, peer::negotiate_direct,
@@ -46,8 +48,12 @@ impl NetherNetListener {
     ) -> std::io::Result<Self> {
         let config = &server.advanced_config.networking.bedrock.nethernet;
         let address = config.address;
-        let listener = TcpListener::bind(address).await?;
-        let local_addr = listener.local_addr()?;
+        let tcp_listener = TcpListener::bind(address).await?;
+        let local_addr = tcp_listener.local_addr()?;
+        let tls_acceptor = load_tls_acceptor(config)?;
+        let https_enabled = tls_acceptor.is_some();
+        let signaling_listener =
+            SignalingListener::bind(tcp_listener, tls_acceptor, &server.stop_token)?;
         let ice_router = Arc::new(
             IceRouter::bind(
                 ice_socket,
@@ -108,7 +114,7 @@ impl NetherNetListener {
         let stop_token = server.stop_token.clone();
         tokio::spawn(async move {
             let result = axum::serve(
-                listener,
+                signaling_listener.tap_io(|_| {}),
                 router.into_make_service_with_connect_info::<SocketAddr>(),
             )
             .with_graceful_shutdown(stop_token.cancelled_owned())
@@ -118,7 +124,13 @@ impl NetherNetListener {
             }
         });
 
-        info!("Bedrock NetherNet signaling is listening on {local_addr}");
+        if https_enabled {
+            info!("Bedrock NetherNet signaling is listening on {local_addr} with HTTPS and HTTP");
+        } else {
+            info!(
+                "Bedrock NetherNet signaling is listening on {local_addr} (HTTP only; configure https_certificate and https_private_key for HTTPS)"
+            );
+        }
         info!("Bedrock NetherNet ICE is listening on {ice_local_addr}");
         Ok(Self {
             incoming: Mutex::new(receiver),

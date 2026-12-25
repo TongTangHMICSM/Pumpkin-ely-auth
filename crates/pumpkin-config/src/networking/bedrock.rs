@@ -41,6 +41,14 @@ pub struct NetherNetConfig {
     /// PKCS#8 P-384 identity key retained across restarts for Trust On First Use.
     #[toml(default = Self::default().identity_key)]
     pub identity_key: PathBuf,
+    /// Optional PEM certificate chain for serving HTTPS on the signaling port.
+    ///
+    /// Use a certificate trusted by Bedrock clients for the hostname they connect with.
+    #[toml(default = Self::default().https_certificate)]
+    pub https_certificate: Option<PathBuf>,
+    /// Optional PEM private key for [`NetherNetConfig::https_certificate`].
+    #[toml(default = Self::default().https_private_key)]
+    pub https_private_key: Option<PathBuf>,
     /// Optional ICE server URLs. Use `external_ip` for NAT with the single-port UDP mux.
     #[toml(default = Self::default().stun_servers)]
     pub stun_servers: Vec<String>,
@@ -99,6 +107,8 @@ impl Default for NetherNetConfig {
             address,
             external_ip: None,
             identity_key: "nethernet-key.der".into(),
+            https_certificate: None,
+            https_private_key: None,
             stun_servers: Vec::new(),
         }
     }
